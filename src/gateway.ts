@@ -12,6 +12,8 @@ const QUEUE_LIMIT = 20;
 /** Muse image side chats are deleted after this much idle time; chat side chats opened with a topic key after the second. */
 export const IMAGE_IDLE_MS = 600_000;
 export const CHAT_IDLE_MS = 7 * 24 * 3_600_000;
+/** Worker side chats (`w-` keys) end with their task, so the sweep retries a delete the relay could not finish soon. */
+export const WORKER_IDLE_MS = 600_000;
 /** Finished jobs and their media are deleted once older than this; checked at start and hourly. */
 export const JOB_RETENTION_MS = 3 * 24 * 3_600_000;
 const JOB_PRUNE_INTERVAL_MS = 3_600_000;
@@ -20,6 +22,7 @@ export interface GatewayOptions {
   readonly now?: () => number;
   readonly imageIdleMs?: number;
   readonly chatIdleMs?: number;
+  readonly workerIdleMs?: number;
 }
 type SideChatKind = "image" | "chat";
 interface SideChat { readonly kind: SideChatKind; readonly thread?: string }

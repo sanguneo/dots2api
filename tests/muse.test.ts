@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accountIdSchema, GatewayError } from "../src/contracts";
@@ -556,20 +556,23 @@ describe("Muse side-chat pruning", () => {
   }, 60_000);
 
   it.each([
-    ["side-1", "deleted", ["Current"]],
-    ["collapsed", "deleted", ["Current"]],
-    ["ambiguous-collapsed", "failed", []],
-    ["unmarked-collapsed", "failed", []],
-    ["gone", "gone", []],
-    ["redirected", "failed", []],
-    ["../invalid", "failed", []],
-  ] as const)("sweeper deletion of %s returns %s without deleting another thread", async (threadId, outcome, expectedDeleted) => {
+    ["side-1", "deleted", undefined, ["Current"]],
+    ["collapsed", "deleted", undefined, ["Current"]],
+    ["ambiguous-collapsed", "failed", "row_count:2", []],
+    ["unmarked-collapsed", "failed", "panel:TimeoutError", []],
+    ["gone", "gone", undefined, []],
+    ["redirected", "failed", "url_mismatch:/login", []],
+    ["../invalid", "failed", "thread_id", []],
+  ] as const)("sweeper deletion of %s returns %s at step %s without deleting another thread", async (threadId, outcome, step, expectedDeleted) => {
     // Given a local Muse page with the requested panel/selection or redirect state.
     deleted.length = 0;
     if (!adapter.deleteThread) throw new Error("Muse adapter must support thread deletion.");
     const result = await adapter.deleteThread({}, threadId, context(true));
-    expect(result).toBe(outcome);
+    expect(result).toEqual(step ? { outcome, step } : { outcome });
     expect(deleted).toEqual([...expectedDeleted]);
+    // The operator log names the outcome and the failed step, and nothing from the page or the credentials.
+    const log = (await readFile(join(dataDir, "logs", "muse-worker.log"), "utf8")).trimEnd().split("\n").at(-1) ?? "";
+    expect(log.replace(/^\S+ /, "").split(" | ")[0]).toBe(`op=delete outcome=${outcome}${step ? ` step=${step}` : ""}`);
   }, 60_000);
 });
 

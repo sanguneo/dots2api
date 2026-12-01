@@ -4,7 +4,7 @@ import { chromium, errors } from "playwright";
 import type { BrowserContext, Page } from "playwright";
 import { z } from "zod";
 import { GatewayError, MUSE_APPROVAL_TIMEOUT_MS } from "../../contracts";
-import type { AdapterContext, Credentials, ProviderAdapter, ReferenceImage, RunResult, ThreadDeletion } from "../../contracts";
+import type { AdapterContext, Credentials, ProviderAdapter, ReferenceImage, RunResult, ThreadDeletionResult } from "../../contracts";
 import { IMAGE_EXTENSIONS, MAX_IMAGES } from "../../images";
 import { downloadFiles, FILE_CARD, generatedMedia, mediaBaseline } from "./media";
 import { ApprovalWait } from "./approval-wait";
@@ -194,26 +194,43 @@ export function resolveSourceUrl(href: string): string | null {
  */
 const PRUNE_STEP_TIMEOUT = 5_000;
 
-/** Opens the side-chat panel when collapsed, then deletes only its single marked current row. */
-async function pruneCurrentThread(page: Page): Promise<boolean> {
+/** The step a failed deletion stopped at, with the error class when one was thrown; never page text or credentials. */
+function failedStep(step: string, error: unknown): string {
+  return sanitizeDiagnostics(error instanceof Error ? `${step}:${error.name}` : step);
+}
+
+/**
+ * Opens the side-chat panel when collapsed, then deletes only its single marked current row. Returns undefined once the
+ * row is deleted, otherwise the step it stopped at, so the operator log can say why a side chat survived.
+ */
+async function pruneCurrentThread(page: Page): Promise<string | undefined> {
   const current = page.locator('[data-testid="hatch-thread-row"][aria-current="page"]');
+  let step = "row_count";
   try {
     // A closed panel unmounts every row, including the open thread's row.
     if (await current.count() === 0) {
+      step = "switcher";
       await page.getByTestId("hatch-chat-switcher-trigger").click({ timeout: PRUNE_STEP_TIMEOUT });
+      step = "panel";
       await current.first().waitFor({ state: "visible", timeout: 10_000 });
     }
-    if (await current.count() !== 1) return false;
+    const rows = await current.count();
+    if (rows !== 1) return `row_count:${rows}`;
+    step = "hover";
     await current.hover({ timeout: PRUNE_STEP_TIMEOUT });
+    step = "menu";
     await current.locator('button[aria-label="More thread actions"]').click({ timeout: PRUNE_STEP_TIMEOUT });
+    step = "delete_item";
     await page.getByRole("menuitem", { name: "Delete", exact: true }).click({ timeout: PRUNE_STEP_TIMEOUT });
+    step = "confirm";
     const confirm = page.getByRole("dialog").filter({ hasText: "Delete side chat?" });
     await confirm.getByRole("button", { name: "Delete", exact: true }).click({ timeout: PRUNE_STEP_TIMEOUT });
+    step = "detach";
     await confirm.waitFor({ state: "detached", timeout: PRUNE_STEP_TIMEOUT });
-    return true;
-  } catch {
+    return undefined;
+  } catch (error) {
     // The result is already captured; a leftover side chat must never fail the job.
-    return false;
+    return failedStep(step, error);
   }
 }
 
@@ -306,21 +323,26 @@ export function createMuseAdapter(site = "https://muse.ai", chatTimeout = CHAT_T
      * Deletes one side chat by id through the same single-row path a finished job uses. "gone" only when Muse itself sends
      * the page home; a page that is not the thread for any other reason is a failure to retry, never a deletion.
      */
-    async deleteThread(credentials, threadId, context): Promise<ThreadDeletion> {
+    async deleteThread(credentials, threadId, context): Promise<ThreadDeletionResult> {
       const config = this.validate(credentials);
-      if (!THREAD_ID.test(threadId)) return "failed";
+      if (!THREAD_ID.test(threadId)) return { outcome: "failed", step: "thread_id" };
+      let step = "browser";
       const browser = await openBrowser({ ...config, login: "false" }, context, origin);
       try {
+        step = "goto";
         const page = browser.pages()[0] ?? await browser.newPage();
         const path = `/thread/${threadId}`;
         await page.goto(new URL(path, origin).href, { waitUntil: "domcontentloaded", timeout: 30_000 });
+        step = "textarea";
         await page.locator("textarea").first().waitFor({ state: "visible", timeout: 20_000 });
         const where = new URL(page.url()).pathname.replace(/\/$/, "");
-        if (where === "/thread/new" || where === "") return "gone";
-        if (where !== path) return "failed";
-        return await pruneCurrentThread(page) ? "deleted" : "failed";
-      } catch {
-        return "failed";
+        if (where === "/thread/new" || where === "") return { outcome: "gone" };
+        // Only the first path segment: another thread's id is not this thread's business.
+        if (where !== path) return { outcome: "failed", step: `url_mismatch:/${where.split("/")[1] ?? ""}` };
+        const stopped = await pruneCurrentThread(page);
+        return stopped === undefined ? { outcome: "deleted" } : { outcome: "failed", step: stopped };
+      } catch (error) {
+        return { outcome: "failed", step: failedStep(step, error) };
       } finally {
         await browser.close();
       }
@@ -453,7 +475,7 @@ export function createMuseAdapter(site = "https://muse.ai", chatTimeout = CHAT_T
         const match = /^\/thread\/([^/]+)\/?$/.exec(new URL(page.url()).pathname);
         const pendingTask = await page.evaluate(hasPendingMuseTask);
         const remoteId = match?.[1] && match[1] !== "new" ? match[1] : null;
-        const pruned = pruneThreads && !pendingTask && await pruneCurrentThread(page);
+        const pruned = pruneThreads && !pendingTask && await pruneCurrentThread(page) === undefined;
         if (remoteId && !pruned) {
           await rememberMuseTranscript(page, statePath, remoteId, {
             message, sources: media.sources, files: downloaded.ids,
