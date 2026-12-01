@@ -102,7 +102,7 @@ try {
       break;
     case "delete": {
       if (!input.threadId || !adapter.deleteThread) throw new GatewayError("muse_worker", "Muse delete needs a thread id.", 400);
-      emit({ type: "deleted", outcome: await adapter.deleteThread(input.credentials, input.threadId, context) });
+      emit({ type: "deleted", ...await adapter.deleteThread(input.credentials, input.threadId, context) });
       break;
     }
     case "run":

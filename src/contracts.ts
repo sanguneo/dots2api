@@ -168,6 +168,11 @@ export interface MuseWatchContext extends AdapterContext {
 }
 /** "gone": the side chat no longer exists remotely. "failed": nothing is known to have been deleted; try again later. */
 export type ThreadDeletion = "deleted" | "gone" | "failed";
+/** A deletion outcome plus, on failure, the credential-free step it stopped at (e.g. `menu:TimeoutError`, `row_count:0`). */
+export interface ThreadDeletionResult {
+  readonly outcome: ThreadDeletion;
+  readonly step?: string;
+}
 export interface ProviderAdapter {
   readonly info: ProviderInfo;
   /** Parse account configuration. Secrets are never returned by API reads. */
@@ -184,7 +189,7 @@ export interface ProviderAdapter {
    */
   reconnect?(credentials: Credentials, context: AdapterContext): Promise<CheckResult>;
   /** Optional: delete one side chat this gateway opened. Must only ever touch that single thread. */
-  deleteThread?(credentials: Credentials, threadId: string, context: AdapterContext): Promise<ThreadDeletion>;
+  deleteThread?(credentials: Credentials, threadId: string, context: AdapterContext): Promise<ThreadDeletionResult>;
 }
 export class GatewayError extends Error {
   constructor(

@@ -30,9 +30,9 @@ function fixture(options: { run?: ProviderAdapter["run"]; deletion?: ThreadDelet
     }),
     deleteThread: options.deleteThread ?? (async (_credentials, id) => {
       if (options.deletion === "throw") throw new Error("private upstream detail");
-      if (options.deletion === "failed") return "failed";
+      if (options.deletion === "failed") return { outcome: "failed" };
       const existed = remote.delete(id);
-      return options.deletion ?? (existed ? "deleted" : "gone");
+      return { outcome: options.deletion ?? (existed ? "deleted" : "gone") };
     }),
   });
   const gateway = new Gateway(store, { dots: adapter("dots"), muse: adapter("muse") });
@@ -144,9 +144,9 @@ test.each(["failed", "throw"] as const)("retries replaced thread after %s deleti
     deleteThread: async (_credentials, id) => {
       if (id === "old" && failOld) {
         if (failure === "throw") throw new Error("private deletion failure");
-        return "failed";
+        return { outcome: "failed" };
       }
-      return f.remote.delete(id) ? "deleted" : "gone";
+      return { outcome: f.remote.delete(id) ? "deleted" : "gone" };
     },
   });
   const account = await f.ready();

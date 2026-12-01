@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { approvalPromptIdSchema, GatewayError, jobApprovalSchema, MAX_FILE_BYTES, MAX_FILES, MUSE_APPROVAL_TIMEOUT_MS } from "../contracts";
-import type { AdapterContext, CheckResult, Credentials, MuseWatchContext, ProviderAdapter, RunFile, RunImage, RunResult, ThreadDeletion } from "../contracts";
+import type { AdapterContext, CheckResult, Credentials, MuseWatchContext, ProviderAdapter, RunFile, RunImage, RunResult, ThreadDeletionResult } from "../contracts";
 import { createMuseAdapter as createBrowserAdapter, sanitizeDiagnostics } from "./muse/engine";
 import { approvalResultSchema, EVENT_LIMIT, jsonLines, readStream, REQUEST_LIMIT, workerProtocolError } from "./muse/ipc";
 import type { ApprovalCommand } from "./muse/ipc";
@@ -53,7 +53,7 @@ const eventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("approval_withdrawn"), promptId: approvalPromptIdSchema }),
   approvalResultSchema,
   z.object({ type: z.literal("checked"), detail: z.string() }),
-  z.object({ type: z.literal("deleted"), outcome: z.enum(["deleted", "gone", "failed"]) }),
+  z.object({ type: z.literal("deleted"), outcome: z.enum(["deleted", "gone", "failed"]), step: z.string().max(240).optional() }),
   z.object({ type: z.literal("file"), name: z.string(), mime: z.string(), dataB64: z.string().max(Math.ceil(MAX_FILE_BYTES / 3) * 4) }),
   z.object({ type: z.literal("completed"), ...resultFields }),
   z.object({ type: z.literal("watch_result"), threadId: z.string(), ...resultFields }),
@@ -255,7 +255,8 @@ async function callWorker(
       outcome = `${terminal.code}: ${terminal.message}`;
       throw new GatewayError(terminal.code, terminal.message, terminal.status, terminal.uncertain);
     }
-    outcome = terminal.type === "completed" || terminal.type === "watched" ? "completed" : "checked";
+    outcome = terminal.type === "completed" || terminal.type === "watched" ? "completed"
+      : terminal.type === "deleted" ? `${terminal.outcome}${terminal.step ? ` step=${terminal.step}` : ""}` : "checked";
     return terminal.type === "completed" ? { ...terminal, files } : terminal;
   } catch (error) {
     if (error instanceof GatewayError) throw error;
@@ -270,7 +271,7 @@ async function callWorker(
     if (killTimer) clearTimeout(killTimer);
     const noise = await stderr;
     // Chrome diagnostics stay out of API responses, but a trimmed tail belongs in the operator's own log file.
-    const tail = noise && outcome !== "completed" && outcome !== "checked"
+    const tail = noise && !["completed", "checked", "deleted", "gone"].includes(outcome)
       ? ` | chrome: ${sanitizeDiagnostics(noise.slice(-WORKER_LOG_TAIL))}`
       : "";
     await logWorkerRun(context, `op=${operation} outcome=${sanitizeDiagnostics(outcome)}${tail}`);
@@ -351,11 +352,11 @@ export function createMuseAdapter(site = "https://muse.ai", chatTimeout = 600_00
       throw lastError;
     },
     reconnect,
-    async deleteThread(credentials, threadId, context): Promise<ThreadDeletion> {
+    async deleteThread(credentials, threadId, context): Promise<ThreadDeletionResult> {
       definition.validate(credentials);
       const result = await callWorker("delete", settings, credentials, "", { ...context, threadId });
       if (result.type !== "deleted") throw new GatewayError("muse_worker", "Unexpected Muse delete result.", 502);
-      return result.outcome;
+      return { outcome: result.outcome, ...(result.step ? { step: result.step } : {}) };
     },
   };
 }

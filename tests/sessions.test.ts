@@ -1,11 +1,12 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApi } from "../src/api";
 import { GatewayError } from "../src/contracts";
 import type { AdapterContext, ProviderAdapter, ProviderId, ThreadDeletion } from "../src/contracts";
-import { CHAT_IDLE_MS, Gateway, IMAGE_IDLE_MS } from "../src/gateway";
+import { CHAT_IDLE_MS, Gateway, IMAGE_IDLE_MS, WORKER_IDLE_MS } from "../src/gateway";
+import { backoffMs } from "../src/muse-threads";
 import { Store } from "../src/store";
 import { parseThreadKey } from "../src/thread-key";
 
@@ -15,7 +16,7 @@ afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 interface Seen { readonly threadId: string | null | undefined; readonly pruneAfter: boolean | undefined }
 
 /** Gateway over scripted adapters and a clock the test moves by hand; nothing sleeps. */
-function fixture(options: { fail?: boolean; deletion?: ThreadDeletion; holdDots?: Promise<void> } = {}) {
+function fixture(options: { fail?: boolean; deletion?: ThreadDeletion; step?: string; deleteError?: Error; holdDots?: Promise<void> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "dots2api-sessions-"));
   const store = new Store(dir);
   cleanups.push(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -36,7 +37,11 @@ function fixture(options: { fail?: boolean; deletion?: ThreadDeletion; holdDots?
       if (options.fail) throw new GatewayError("muse_result", "Muse finished without text or an image.", 502);
       return { text: "answer", remoteId: context.threadId ?? `thread-${++counter}` };
     },
-    ...(id === "muse" ? { deleteThread: async (_c: unknown, threadId: string) => { deleted.push(threadId); return options.deletion ?? "deleted"; } } : {}),
+    ...(id === "muse" ? { deleteThread: async (_c: unknown, threadId: string) => {
+      deleted.push(threadId);
+      if (options.deleteError) throw options.deleteError;
+      return { outcome: options.deletion ?? "deleted", ...(options.step ? { step: options.step } : {}) };
+    } } : {}),
   });
   const gateway = new Gateway(store, { dots: adapter("dots"), muse: adapter("muse") }, undefined, { now: () => clock.now });
   return { dir, store, gateway, clock, seen, deleted, checks, app: createApi(gateway) };
@@ -252,5 +257,87 @@ describe("startup re-check", () => {
     expect(await f.gateway.recheckErroredAccounts()).toBe(1);
     expect(f.store.account(broken.id)?.status).toBe("ready");
     expect(f.checks).toEqual(["dots"]);
+  });
+});
+
+describe("worker chat cleanup retries", () => {
+  const quiet = () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    cleanups.push(() => warn.mockRestore());
+    return warn;
+  };
+  const list = async (f: ReturnType<typeof fixture>) =>
+    (await (await f.app.request("http://localhost/api/muse-threads", { headers: { authorization: `Bearer ${f.store.apiKey}` } })).json()).threads;
+
+  test("a w- chat is swept after 10 idle minutes while other keyed chats keep the 7-day rule", async () => {
+    const f = fixture();
+    await readyAccount(f, "muse");
+    await run(f, "chat", "w-task");
+    await run(f, "chat", "topic");
+    f.clock.now += WORKER_IDLE_MS - 1;
+    expect(await f.gateway.sweepThreads()).toBe(0);
+    f.clock.now += 1;
+    expect(await f.gateway.sweepThreads()).toBe(1);
+    expect(f.deleted).toEqual(["thread-1"]);
+    expect(f.store.museThreads().map((t) => t.key)).toEqual(["topic"]);
+  });
+
+  test("failed deletions back off from 1 minute, doubling, and the list shows the count and step", async () => {
+    const warn = quiet();
+    const f = fixture({ deletion: "failed", step: "menu:TimeoutError" });
+    await readyAccount(f, "muse");
+    await run(f, "chat", "w-task");
+    f.clock.now += WORKER_IDLE_MS;
+    await f.gateway.sweepThreads();
+    expect(f.deleted).toHaveLength(1);
+    expect(warn.mock.calls.at(-1)?.[0]).toStartWith("[muse-threads] delete failed step=menu:TimeoutError fails=1 retry_in=1m ");
+    // Inside each window nothing is attempted; at its end exactly one attempt runs.
+    for (const [count, wait] of [[2, 60_000], [3, 120_000], [4, 240_000]] as const) {
+      f.clock.now += wait - 1;
+      await f.gateway.sweepThreads();
+      expect(f.deleted).toHaveLength(count - 1);
+      f.clock.now += 1;
+      await f.gateway.sweepThreads();
+      expect(f.deleted).toHaveLength(count);
+    }
+    expect(await list(f)).toEqual([{
+      key: "w-task", thread: "thread-1", kind: "chat", account: f.store.museThreads()[0]?.accountId.slice(0, 8),
+      lastUsed: new Date(1_000_000).toISOString(), failCount: 4, step: "menu:TimeoutError",
+      nextRetry: new Date(f.clock.now + 480_000).toISOString(),
+    }]);
+  });
+
+  test("the backoff is capped at 6 hours", () => {
+    expect([1, 2, 3, 9, 10, 50].map(backoffMs)).toEqual([60_000, 120_000, 240_000, 15_360_000, 21_600_000, 21_600_000]);
+  });
+
+  test("a thrown failure logs its class and code but never its message, and success clears the count", async () => {
+    const warn = quiet();
+    const failing = fixture({ deleteError: new GatewayError("muse_worker", "secret-token-in-message", 502) });
+    await readyAccount(failing, "muse");
+    await run(failing, "chat", "w-task");
+    failing.clock.now += WORKER_IDLE_MS;
+    await failing.gateway.sweepThreads();
+    const line = String(warn.mock.calls.at(-1)?.[0]);
+    expect(line).toContain("step=error:GatewayError/muse_worker fails=1");
+    expect(line).not.toContain("secret");
+    const f = fixture();
+    await readyAccount(f, "muse");
+    await run(f, "chat", "w-task");
+    f.clock.now += WORKER_IDLE_MS;
+    expect(await f.gateway.sweepThreads()).toBe(1);
+    expect(await list(f)).toEqual([]);
+  });
+
+  test("an account that is not ready is logged as the failed step", async () => {
+    const warn = quiet();
+    const f = fixture();
+    const account = await readyAccount(f, "muse");
+    await run(f, "chat", "w-task");
+    f.gateway.update(account.id, { enabled: false });
+    f.clock.now += WORKER_IDLE_MS;
+    await f.gateway.sweepThreads();
+    expect(f.deleted).toEqual([]);
+    expect(String(warn.mock.calls.at(-1)?.[0])).toContain("step=account:disabled fails=1");
   });
 });

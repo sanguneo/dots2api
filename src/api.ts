@@ -108,6 +108,7 @@ export function createApi(gateway: Gateway, dotsAuth?: DotsAuth, museLogin?: Mus
     }
     return c.json({ ok: true });
   });
+  app.get("/api/muse-threads", (c) => c.json({ threads: gateway.museThreads.list() }));
   app.delete("/api/muse-threads/:key", async (c) => {
     const key = parseThreadKey(c.req.param("key"), undefined);
     // Route parameters are always present; parsing applies the same contract as creation.
