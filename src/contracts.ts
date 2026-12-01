@@ -161,6 +161,7 @@ export interface MuseWatchThread {
   readonly output: string;
 }
 export interface MuseWatchContext extends AdapterContext {
+  readonly onWatchHealthy?: () => void;
   readonly threads: readonly MuseWatchThread[];
   readonly onWatchBaseline?: (threadId: string, mediaHashes: readonly string[]) => void;
   readonly onWatchApproval: (threadId: string | null, approval: JobApproval, choose: (choiceId: string) => Promise<boolean>) => () => void;

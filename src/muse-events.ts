@@ -8,6 +8,7 @@ import { followupContentHash, followupMediaHashes, MuseFollowups } from "./muse-
 export class MuseEvents {
   private readonly watching = new Map<AccountId, { readonly abort: AbortController; readonly done: Promise<void> }>();
   private readonly decisions = new Map<AccountId, Set<Promise<void>>>();
+  private readonly retries = new Map<AccountId, { readonly delayMs: number; readonly retryAt: number }>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private stopped = false;
 
@@ -81,6 +82,7 @@ export class MuseEvents {
         continue;
       }
       if (this.watching.has(account.id)) continue;
+      if ((this.retries.get(account.id)?.retryAt ?? 0) > Date.now()) continue;
       if (this.followups.pausedUntil(account.id) > Date.now()) continue;
       const abort = new AbortController();
       // Defer execution until the ownership record exists, even when an adapter fails synchronously.
@@ -98,6 +100,7 @@ export class MuseEvents {
             threadId: job.remoteId ?? "", jobId: job.followup?.originJobId ?? job.id, output: job.output,
           })),
           saveCredentials: repaired => { this.gateway.store.saveAccount(this.gateway.account(account.id), repaired); },
+          onWatchHealthy: () => { if (!abort.signal.aborted) this.retries.delete(account.id); },
           onWatchBaseline: (threadId, hashes) => this.followups.baseline(account.id, threadId, hashes),
           onWatchApproval: (threadId, prompt, choose) => {
             const event = this.event(account.id, threadId);
@@ -128,9 +131,13 @@ export class MuseEvents {
           onWatchResult: (threadId, result) => this.result(account.id, threadId, result),
         };
         await adapter.watch?.(credentials, context);
+        if (!abort.signal.aborted) this.retries.delete(account.id);
       }).catch(error => {
         if (!abort.signal.aborted) {
-          console.warn(`[muse-events] watcher failed account=${account.id}: ${error instanceof Error ? error.name : "unknown"}`);
+          const prior = this.retries.get(account.id);
+          const delayMs = prior ? Math.min(prior.delayMs * 2, 300_000) : 30_000;
+          this.retries.set(account.id, { delayMs, retryAt: Date.now() + delayMs });
+          console.warn(`[muse-events] watcher failed: ${error instanceof GatewayError ? "GatewayError" : "error"}; backoff_ms=${delayMs}`);
           if (error instanceof GatewayError && error.code === "approval_timeout") {
             for (const event of this.pending().filter(job => job.accountId === account.id && ["running", "approval_required"].includes(job.status))) {
               this.gateway.store.saveJob({

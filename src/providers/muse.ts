@@ -59,6 +59,7 @@ const eventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("watch_result"), threadId: z.string(), ...resultFields }),
   z.object({ type: z.literal("watch_baseline"), threadId: z.string(), hashes: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(512) }),
   z.object({ type: z.literal("watched") }),
+  z.object({ type: z.literal("watch_healthy") }),
   z.object({ type: z.literal("failed"), code: z.string(), message: z.string(), status: z.number(), uncertain: z.boolean() }),
 ]);
 type WorkerEvent = z.infer<typeof eventSchema>;
@@ -240,6 +241,10 @@ async function callWorker(
             if (!watch) throw workerProtocolError();
             // A verified frame already produced by the browser must survive account preemption.
             watch.onWatchResult(event.threadId, runResult(event, files.splice(0)));
+            break;
+          case "watch_healthy":
+            if (!watch) throw workerProtocolError();
+            watch.onWatchHealthy?.();
             break;
           case "watch_baseline":
             if (!watch) throw workerProtocolError();

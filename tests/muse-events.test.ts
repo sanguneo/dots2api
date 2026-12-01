@@ -1,10 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApi } from "../src/api";
 import type { MuseWatchContext, ProviderAdapter } from "../src/contracts";
 import { Gateway } from "../src/gateway";
+import { MuseEvents } from "../src/muse-events";
 import { Store } from "../src/store";
 import { createMuseAdapter } from "../src/providers/muse";
 
@@ -38,6 +39,63 @@ async function fixture(watch: (context: MuseWatchContext) => Promise<void>, onRu
     },
   };
 }
+
+test("idle watcher retries are per account, capped, and reset by a healthy scan", async () => {
+  let attempts = 0;
+  let otherAttempts = 0;
+  let healthy = false;
+  let cancel = false;
+  const entered = Promise.withResolvers<void>();
+  const f = await fixture(async context => {
+    if (context.accountId !== f.account.id) { otherAttempts++; return; }
+    attempts++;
+    if (cancel) {
+      entered.resolve();
+      await new Promise<void>(resolve => context.signal.addEventListener("abort", () => resolve(), { once: true }));
+      context.signal.throwIfAborted();
+    }
+    if (healthy) context.onWatchHealthy?.();
+    throw new Error("watch failed");
+  });
+  const events = new MuseEvents(f.gateway);
+  let now = Date.now();
+  const tick = async (advance: number) => {
+    setSystemTime(new Date(now += advance));
+    events.start();
+    await events.drain();
+    events.stop();
+  };
+  try {
+    const other = f.gateway.create("muse", "Second", {});
+    await f.gateway.check(other.id);
+    await tick(0);
+    for (const wait of [30_000, 60_000, 120_000, 240_000, 300_000, 300_000]) {
+      const before = attempts;
+      const otherBefore = otherAttempts;
+      await tick(wait - 1);
+      expect(attempts).toBe(before);
+      expect(otherAttempts).toBe(otherBefore + 1);
+      await tick(1);
+      expect(attempts).toBe(before + 1);
+    }
+    cancel = true;
+    setSystemTime(new Date(now += 300_000));
+    events.start();
+    await entered.promise;
+    await events.pause(f.account.id);
+    events.stop();
+    cancel = false;
+    healthy = true;
+    const before = attempts;
+    await tick(0);
+    expect(attempts).toBe(before + 1);
+    healthy = false;
+    await tick(29_999);
+    expect(attempts).toBe(before + 1);
+    await tick(1);
+    expect(attempts).toBe(before + 2);
+  } finally { events.stop(); await events.drain(); setSystemTime(); await f.close(); }
+});
 
 test("late approvals and side task files remain deliverable after the original job completed", async () => {
   const published = Promise.withResolvers<void>();
