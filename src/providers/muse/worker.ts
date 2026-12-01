@@ -113,6 +113,7 @@ try {
       if (!adapter.watch) throw workerProtocolError();
       await adapter.watch(input.credentials, {
         ...context, threads: input.threads,
+        onWatchHealthy: () => emit({ type: "watch_healthy" }),
         onWatchBaseline: (threadId, hashes) => emit({ type: "watch_baseline", threadId, hashes }),
         onWatchApproval: publishApproval,
         onWatchResult: (threadId, result) => {

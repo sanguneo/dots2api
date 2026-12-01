@@ -220,6 +220,8 @@ export async function watchMusePage(page: Page, origin: URL, context: MuseWatchC
       if (await visit(`/thread/${id}`) && activePath() === id) await establishBaseline(id);
     }
     let next = 0;
+    let reportHealthy = context.onWatchHealthy;
+    let scanned = false;
     while (!context.signal.aborted) {
       const routes = ["/", ...[...targets].map((id) => `/thread/${id}`)];
       const route = routes[next] ?? "/";
@@ -251,7 +253,13 @@ export async function watchMusePage(page: Page, origin: URL, context: MuseWatchC
         await delay(250, undefined, { signal: context.signal });
       }
       if (!ready) await delay(250, undefined, { signal: context.signal });
+      if (ready) scanned = true;
       next = (next + 1) % routes.length;
+      // A watcher normally lives until cancelled. Report recovery after a full pass, not just browser launch.
+      if (next === 0 && scanned && reportHealthy) {
+        reportHealthy();
+        reportHealthy = undefined;
+      }
     }
   } catch (error) {
     if (!context.signal.aborted) {
